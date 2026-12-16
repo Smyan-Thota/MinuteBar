@@ -33,6 +33,13 @@ static NSString *const ShortcutNames[] = {@"Off", @"⌃⇧Space", @"⌃⌥Space"
 }
 @end
 
+@interface SmokeDrag : NSObject
+@property(nonatomic, strong) NSTableView *draggingSource;
+@property(nonatomic, strong) NSPasteboard *draggingPasteboard;
+@end
+@implementation SmokeDrag
+@end
+
 @interface MinuteBar : NSObject <NSApplicationDelegate, NSPopoverDelegate, NSTableViewDataSource, NSTableViewDelegate, UNUserNotificationCenterDelegate> {
     Engine *_engine;
     NSStatusItem *_status;
@@ -46,6 +53,10 @@ static NSString *const ShortcutNames[] = {@"Off", @"⌃⇧Space", @"⌃⌥Space"
     NSTextField *_taskEmpty;
     NSTextField *_taskCount;
     NSTextField *_duration;
+    NSPopUpButton *_timerPicker;
+    NSPopUpButton *_watchPicker;
+    NSTextField *_timerBinding;
+    NSTextField *_watchBinding;
     NSTextField *_timerDisplay;
     NSTextField *_timerState;
     NSButton *_timerButton;
@@ -59,6 +70,12 @@ static NSString *const ShortcutNames[] = {@"Off", @"⌃⇧Space", @"⌃⌥Space"
     NSArray<NSDictionary *> *_tasks;
     NSArray<NSNumber *> *_laps;
     MBClockView _clock;
+    NSDictionary *_statusInfo;
+    NSString *_focusLabel;
+    NSString *_timerLabel;
+    NSString *_watchLabel;
+    id _timerChoice;
+    id _watchChoice;
     NSString *_message;
     BOOL _statusShowsTimer;
     BOOL _statusShowsFinished;
@@ -142,6 +159,20 @@ static uint64_t ParseDuration(NSString *input) {
     return duration <= 86399 ? duration : 0;
 }
 
+static NSString *CompactTaskTitle(NSString *title, NSFont *font, CGFloat maxWidth) {
+    if (!title.length) return @"";
+    NSDictionary *attributes = @{NSFontAttributeName: font};
+    if ([title sizeWithAttributes:attributes].width <= maxWidth) return title;
+    __block NSUInteger end = 0;
+    [title enumerateSubstringsInRange:NSMakeRange(0, title.length) options:NSStringEnumerationByComposedCharacterSequences
+                            usingBlock:^(__unused NSString *part, NSRange range, __unused NSRange entire, BOOL *stop) {
+        NSString *candidate = [[title substringToIndex:NSMaxRange(range)] stringByAppendingString:@"…"];
+        if ([candidate sizeWithAttributes:attributes].width > maxWidth) *stop = YES;
+        else end = NSMaxRange(range);
+    }];
+    return [[title substringToIndex:end] stringByAppendingString:@"…"];
+}
+
 static OSStatus HotkeyEvent(__unused EventHandlerCallRef next, EventRef event, void *context) {
     EventHotKeyID identifier;
     OSStatus status = GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, NULL,
@@ -189,6 +220,7 @@ static OSStatus HotkeyEvent(__unused EventHandlerCallRef next, EventRef event, v
     }
     [self buildStatusItem];
     _clock = mb_clocks(_engine);
+    [self refreshStatus];
     if (_smoke) {
         dispatch_async(dispatch_get_main_queue(), ^{
             BOOL ok = [self runSmoke];
@@ -231,6 +263,8 @@ static OSStatus HotkeyEvent(__unused EventHandlerCallRef next, EventRef event, v
     _status.button.action = @selector(togglePopover:);
     [_status.button setAccessibilityLabel:@"MinuteBar"];
     _status.button.toolTip = @"MinuteBar";
+    _timerChoice = @"focus";
+    _watchChoice = @"focus";
 }
 
 - (void)buildPopover {
@@ -267,9 +301,11 @@ static OSStatus HotkeyEvent(__unused EventHandlerCallRef next, EventRef event, v
     [root addSubview:_notice];
     [self changeTab:nil];
     [self refreshFull];
+    if (_clock.timer_finished) _timerChoice = [self taskForStatusKey:@"timer_task"][@"id"] ?: NSNull.null;
     if (_clock.duration_s != 300) {
         _duration.stringValue = ClockText(_clock.duration_s * 1000, NO, NO);
     }
+    [self refreshPickers];
     if (_message.length) [self showMessage:_message];
     else [self showShortcutHint];
 }
@@ -328,17 +364,37 @@ static OSStatus HotkeyEvent(__unused EventHandlerCallRef next, EventRef event, v
     return page;
 }
 
+- (NSPopUpButton *)taskPickerIn:(NSView *)page name:(NSString *)name action:(SEL)action {
+    [page addSubview:Label(@"Task", 12, NSFontWeightSemibold, NSColor.secondaryLabelColor, NSMakeRect(20, 10, 40, 22))];
+    NSPopUpButton *picker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(64, 5, 270, 30) pullsDown:NO];
+    [picker setAccessibilityLabel:name];
+    picker.target = self;
+    picker.action = action;
+    [page addSubview:picker];
+    return picker;
+}
+
+- (NSTextField *)bindingLabelIn:(NSView *)page {
+    NSTextField *label = Label(@"", 13, NSFontWeightMedium, NSColor.labelColor, NSMakeRect(73, 10, 258, 22));
+    label.lineBreakMode = NSLineBreakByTruncatingTail;
+    label.hidden = YES;
+    [page addSubview:label];
+    return label;
+}
+
 - (NSView *)timerPage {
     TopView *page = [self page];
-    _timerState = Label(@"Ready", 12, NSFontWeightSemibold, NSColor.secondaryLabelColor, NSMakeRect(18, 18, 318, 21));
+    _timerPicker = [self taskPickerIn:page name:@"Countdown task" action:@selector(chooseTimerTask:)];
+    _timerBinding = [self bindingLabelIn:page];
+    _timerState = Label(@"Ready", 12, NSFontWeightSemibold, NSColor.secondaryLabelColor, NSMakeRect(18, 37, 318, 20));
     _timerState.alignment = NSTextAlignmentCenter;
     [page addSubview:_timerState];
-    _timerDisplay = ClockLabel(NSMakeRect(18, 40, 318, 65));
+    _timerDisplay = ClockLabel(NSMakeRect(18, 55, 318, 65));
     [page addSubview:_timerDisplay];
-    _timerButton = TextButton(@"Start", self, @selector(toggleTimer:), NSMakeRect(66, 113, 138, 32));
+    _timerButton = TextButton(@"Start", self, @selector(toggleTimer:), NSMakeRect(66, 121, 138, 32));
     _timerButton.contentTintColor = NSColor.controlAccentColor;
     [page addSubview:_timerButton];
-    _timerReset = TextButton(@"Reset", self, @selector(resetTimer:), NSMakeRect(211, 113, 78, 32));
+    _timerReset = TextButton(@"Reset", self, @selector(resetTimer:), NSMakeRect(211, 121, 78, 32));
     [page addSubview:_timerReset];
     AddSeparator(page, 162);
 
@@ -366,14 +422,16 @@ static OSStatus HotkeyEvent(__unused EventHandlerCallRef next, EventRef event, v
 
 - (NSView *)stopwatchPage {
     TopView *page = [self page];
-    _watchDisplay = ClockLabel(NSMakeRect(18, 16, 318, 65));
+    _watchPicker = [self taskPickerIn:page name:@"Stopwatch task" action:@selector(chooseWatchTask:)];
+    _watchBinding = [self bindingLabelIn:page];
+    _watchDisplay = ClockLabel(NSMakeRect(18, 35, 318, 65));
     [page addSubview:_watchDisplay];
-    _watchButton = TextButton(@"Start", self, @selector(toggleWatch:), NSMakeRect(19, 90, 126, 32));
+    _watchButton = TextButton(@"Start", self, @selector(toggleWatch:), NSMakeRect(19, 104, 126, 32));
     _watchButton.contentTintColor = NSColor.controlAccentColor;
     [page addSubview:_watchButton];
-    _lapButton = TextButton(@"Lap", self, @selector(addLap:), NSMakeRect(152, 90, 88, 32));
+    _lapButton = TextButton(@"Lap", self, @selector(addLap:), NSMakeRect(152, 104, 88, 32));
     [page addSubview:_lapButton];
-    _watchReset = TextButton(@"Reset", self, @selector(resetWatch:), NSMakeRect(247, 90, 88, 32));
+    _watchReset = TextButton(@"Reset", self, @selector(resetWatch:), NSMakeRect(247, 104, 88, 32));
     [page addSubview:_watchReset];
     AddSeparator(page, 140);
     [page addSubview:Label(@"Lap", 11, NSFontWeightSemibold, NSColor.secondaryLabelColor, NSMakeRect(23, 152, 80, 20))];
@@ -419,11 +477,90 @@ static OSStatus HotkeyEvent(__unused EventHandlerCallRef next, EventRef event, v
         [self showMessage:result[@"error"]];
         return NO;
     }
+    _clock = mb_clocks(_engine);
+    [self refreshStatus];
     [self refreshFull];
+    [self refreshPickers];
+    if ([action[@"action"] isEqual:@"focus"]) [_taskTable reloadData];
     [self refreshClock];
     [self showShortcutHint];
     [self scheduleTick];
     return YES;
+}
+
+- (void)refreshStatus {
+    _statusInfo = ReadJSON(mb_status(_engine));
+    for (NSString *key in @[@"focus", @"timer_task", @"watch_task"]) {
+        id value = _statusInfo[key];
+        NSString *label = CompactTaskTitle([value isKindOfClass:NSDictionary.class] ? value[@"title"] : nil, _status.button.font, 124);
+        if ([key isEqualToString:@"focus"]) _focusLabel = label;
+        else if ([key isEqualToString:@"timer_task"]) _timerLabel = label;
+        else _watchLabel = label;
+    }
+}
+
+- (NSDictionary *)taskForStatusKey:(NSString *)key {
+    id task = _statusInfo[key];
+    return [task isKindOfClass:NSDictionary.class] ? task : nil;
+}
+
+- (id)resolveChoice:(id)choice {
+    if ([choice isEqual:@"focus"]) return [self taskForStatusKey:@"focus"][@"id"] ?: NSNull.null;
+    return choice ?: NSNull.null;
+}
+
+- (void)chooseTimerTask:(NSPopUpButton *)picker {
+    _timerChoice = picker.selectedItem.representedObject;
+}
+- (void)chooseWatchTask:(NSPopUpButton *)picker { _watchChoice = picker.selectedItem.representedObject; }
+
+- (void)addPickerItem:(NSString *)title value:(id)value to:(NSPopUpButton *)picker {
+    // NSMenu allows duplicate titles. Two tasks can legitimately have the same name.
+    NSString *compact = CompactTaskTitle(title, [NSFont menuFontOfSize:0], 222);
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:compact action:@selector(selectTaskItem:) keyEquivalent:@""];
+    item.target = self;
+    item.toolTip = title;
+    item.representedObject = value;
+    [picker.menu addItem:item];
+}
+
+- (void)selectTaskItem:(NSMenuItem *)item {
+    NSPopUpButton *picker = item.menu == _timerPicker.menu ? _timerPicker : _watchPicker;
+    [picker selectItem:item];
+    if (picker == _timerPicker) [self chooseTimerTask:picker];
+    else [self chooseWatchTask:picker];
+}
+
+- (id)fillPicker:(NSPopUpButton *)picker binding:(NSTextField *)binding choice:(id)choice
+      linkedTask:(NSDictionary *)linked locked:(BOOL)locked {
+    picker.hidden = locked;
+    binding.hidden = !locked;
+    if (locked) {
+        NSString *title = linked[@"title"] ?: @"No task";
+        binding.stringValue = title;
+        binding.toolTip = title;
+        [binding setAccessibilityLabel:[NSString stringWithFormat:@"Task: %@", title]];
+        return choice;
+    }
+    [picker removeAllItems];
+    NSDictionary *focus = [self taskForStatusKey:@"focus"];
+    NSString *focusName = focus ? [NSString stringWithFormat:@"Current: %@", CompactTaskTitle(focus[@"title"], _status.button.font, 194)]
+                                : @"Current task";
+    [self addPickerItem:focusName value:@"focus" to:picker];
+    [self addPickerItem:@"No task" value:NSNull.null to:picker];
+    for (NSDictionary *task in _tasks) {
+        if (![task[@"done"] boolValue] || [task[@"id"] isEqual:linked[@"id"]]) {
+            [self addPickerItem:task[@"title"] value:task[@"id"] to:picker];
+        }
+    }
+    for (NSMenuItem *item in picker.itemArray) {
+        if ([item.representedObject isEqual:choice]) {
+            [picker selectItem:item];
+            return choice;
+        }
+    }
+    [picker selectItemAtIndex:0];
+    return @"focus";
 }
 
 - (void)refreshFull {
@@ -446,6 +583,13 @@ static OSStatus HotkeyEvent(__unused EventHandlerCallRef next, EventRef event, v
     }
 }
 
+- (void)refreshPickers {
+    if (!_popover) return;
+    BOOL timerLocked = _clock.timer_running || _clock.timer_ms > 0;
+    _timerChoice = [self fillPicker:_timerPicker binding:_timerBinding choice:_timerChoice linkedTask:[self taskForStatusKey:@"timer_task"] locked:timerLocked];
+    _watchChoice = [self fillPicker:_watchPicker binding:_watchBinding choice:_watchChoice linkedTask:[self taskForStatusKey:@"watch_task"] locked:_clock.watch_started];
+}
+
 - (void)refreshClock {
     _clock = mb_clocks(_engine);
     if (_clock.timer_running && !_clock.timer_ms &&
@@ -458,6 +602,11 @@ static OSStatus HotkeyEvent(__unused EventHandlerCallRef next, EventRef event, v
             if (_retryAt) [self showShortcutHint];
             _retryAt = nil;
             _clock = mb_clocks(_engine);
+            if (_popover) {
+                [self refreshStatus];
+                [self refreshFull];
+                [self refreshPickers];
+            }
             [self alertTimerFinished];
         }
     }
@@ -485,15 +634,21 @@ static OSStatus HotkeyEvent(__unused EventHandlerCallRef next, EventRef event, v
     }
 
     BOOL statusShowsTimer = _clock.show_clock && (running || finished);
-    NSString *title = @"";
-    if (statusShowsTimer) title = ClockText(remaining, YES, NO);
-    else if (_clock.show_clock && watching) title = ClockText(elapsed, NO, NO);
+    BOOL statusShowsWatch = _clock.show_clock && !statusShowsTimer && watching;
+    NSString *clock = statusShowsTimer ? ClockText(remaining, YES, NO) : (statusShowsWatch ? ClockText(elapsed, NO, NO) : @"");
+    NSString *task = @"";
+    if ([_statusInfo[@"show_task"] boolValue]) {
+        task = statusShowsTimer ? _timerLabel : (statusShowsWatch ? _watchLabel : _focusLabel);
+    }
+    NSString *title = task.length && clock.length ? [NSString stringWithFormat:@"%@ · %@", task, clock]
+                                                 : (task.length ? task : clock);
     if (![_status.button.title isEqualToString:title] || _statusShowsTimer != statusShowsTimer) {
         _statusShowsTimer = statusShowsTimer;
         _status.button.title = title;
-        [_status.button setAccessibilityLabel:title.length
-            ? [NSString stringWithFormat:@"MinuteBar, %@ %@", statusShowsTimer ? @"timer" : @"stopwatch", title]
-            : @"MinuteBar"];
+        NSString *clockName = statusShowsTimer ? @"timer" : @"stopwatch";
+        NSString *context = clock.length ? [NSString stringWithFormat:@"%@ %@", clockName, clock] : @"";
+        NSString *prefix = task.length ? [NSString stringWithFormat:@"MinuteBar, %@", task] : @"MinuteBar";
+        [_status.button setAccessibilityLabel:context.length ? [NSString stringWithFormat:@"%@, %@", prefix, context] : prefix];
     }
     if (_statusShowsFinished != finished) {
         _statusShowsFinished = finished;
@@ -581,6 +736,10 @@ static OSStatus HotkeyEvent(__unused EventHandlerCallRef next, EventRef event, v
 
 - (void)toggleTask:(NSButton *)sender { [self perform:@{@"action": @"toggle", @"index": @(sender.tag)}]; }
 - (void)deleteTask:(NSButton *)sender { [self perform:@{@"action": @"delete", @"index": @(sender.tag)}]; }
+- (void)focusTask:(NSButton *)sender {
+    if (sender.tag < 0 || (NSUInteger)sender.tag >= _tasks.count) return;
+    [self perform:@{@"action": @"focus", @"task_id": _tasks[(NSUInteger)sender.tag][@"id"]}];
+}
 - (void)clearDone:(__unused id)sender { [self perform:@{@"action": @"clear_done"}]; }
 
 - (void)deleteSelectedTask {
@@ -633,7 +792,10 @@ static OSStatus HotkeyEvent(__unused EventHandlerCallRef next, EventRef event, v
         check.state = done ? NSControlStateValueOn : NSControlStateValueOff;
         [check setAccessibilityLabel:[NSString stringWithFormat:@"%@ %@", done ? @"Reopen" : @"Complete", title]];
         [cell addSubview:check];
-        NSTextField *label = Label(title, 14, NSFontWeightMedium, NSColor.labelColor, NSMakeRect(37, 8, width - 73, 20));
+        uint64_t countdown = [task[@"timer_ms"] unsignedLongLongValue], watch = [task[@"watch_ms"] unsignedLongLongValue];
+        uint64_t tracked = countdown + MIN(UINT64_MAX - countdown, watch);
+        NSTextField *label = Label(title, 14, NSFontWeightMedium, NSColor.labelColor,
+                                   NSMakeRect(37, tracked ? 15 : 8, width - 102, 20));
         label.lineBreakMode = NSLineBreakByTruncatingTail;
         label.toolTip = title;
         if (done) {
@@ -644,6 +806,18 @@ static OSStatus HotkeyEvent(__unused EventHandlerCallRef next, EventRef event, v
             }];
         }
         [cell addSubview:label];
+        if (tracked) {
+            NSString *summary = [NSString stringWithFormat:@"%@ tracked", tracked < 1000 ? @"<1s" : ClockText(tracked, NO, NO)];
+            NSTextField *time = Label(summary, 10, NSFontWeightRegular, NSColor.secondaryLabelColor, NSMakeRect(37, 1, width - 102, 14));
+            [cell addSubview:time];
+        }
+        BOOL pinned = [task[@"id"] isEqual:_statusInfo[@"pinned_id"]];
+        NSButton *pin = IconButton(pinned ? @"pin.fill" : @"pin", pinned ? @"Unpin from menu bar" : @"Pin to menu bar",
+                                   self, @selector(focusTask:), NSMakeRect(width - 61, 6, 25, 24));
+        pin.tag = row;
+        pin.enabled = !done;
+        pin.contentTintColor = pinned ? NSColor.controlAccentColor : NSColor.secondaryLabelColor;
+        [cell addSubview:pin];
         NSButton *remove = IconButton(@"xmark", @"Delete task", self, @selector(deleteTask:), NSMakeRect(width - 32, 6, 26, 24));
         remove.contentTintColor = NSColor.secondaryLabelColor;
         remove.tag = row;
@@ -696,7 +870,17 @@ static OSStatus HotkeyEvent(__unused EventHandlerCallRef next, EventRef event, v
 
 - (void)startTimer:(__unused id)sender {
     uint64_t seconds = ParseDuration(_duration.stringValue);
-    if ([self perform:@{@"action": @"start_timer", @"seconds": @(seconds)}]) [self askForAlerts];
+    NSDictionary *linked = [self taskForStatusKey:@"timer_task"];
+    BOOL useLinked = _clock.timer_running || _clock.timer_ms > 0;
+    id task = useLinked ? (linked[@"id"] ?: NSNull.null) : [self resolveChoice:_timerChoice];
+    [self startCountdown:seconds task:task];
+}
+
+- (void)startCountdown:(uint64_t)seconds task:(id)task {
+    if ([self perform:@{@"action": @"start_timer", @"seconds": @(seconds), @"task_id": task}]) {
+        _timerChoice = task;
+        [self askForAlerts];
+    }
 }
 
 - (void)timerPreset:(NSButton *)sender {
@@ -710,11 +894,18 @@ static OSStatus HotkeyEvent(__unused EventHandlerCallRef next, EventRef event, v
         [self startTimer:nil];
         return;
     }
+    if (_clock.timer_finished) {
+        [self startCountdown:_clock.duration_s task:[self resolveChoice:_timerChoice]];
+        return;
+    }
     if ([self perform:@{@"action": @"toggle_timer"}] && _clock.timer_running) [self askForAlerts];
 }
 
 - (void)resetTimer:(__unused id)sender { [self perform:@{@"action": @"reset_timer"}]; }
-- (void)toggleWatch:(__unused id)sender { [self perform:@{@"action": @"toggle_watch"}]; }
+- (void)toggleWatch:(__unused id)sender {
+    if (_clock.watch_started) [self perform:@{@"action": @"toggle_watch"}];
+    else [self perform:@{@"action": @"start_watch", @"task_id": [self resolveChoice:_watchChoice]}];
+}
 - (void)addLap:(__unused id)sender {
     if ([self perform:@{@"action": @"lap"}]) [_lapTable scrollRowToVisible:0];
 }
@@ -768,6 +959,9 @@ static OSStatus HotkeyEvent(__unused EventHandlerCallRef next, EventRef event, v
     NSMenuItem *clock = [menu addItemWithTitle:@"Show active clock in menu bar" action:@selector(toggleMenuClock:) keyEquivalent:@""];
     clock.target = self;
     clock.state = _clock.show_clock ? NSControlStateValueOn : NSControlStateValueOff;
+    NSMenuItem *task = [menu addItemWithTitle:@"Show task title in menu bar" action:@selector(toggleMenuTask:) keyEquivalent:@""];
+    task.target = self;
+    task.state = [_statusInfo[@"show_task"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
 
     NSMenuItem *shortcutItem = [menu addItemWithTitle:@"Global shortcut" action:nil keyEquivalent:@""];
     shortcutItem.submenu = [NSMenu new];
@@ -782,6 +976,8 @@ static OSStatus HotkeyEvent(__unused EventHandlerCallRef next, EventRef event, v
     quit.target = NSApp;
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, NSHeight(_settings.bounds)) inView:_settings];
 }
+
+- (void)toggleMenuTask:(__unused id)sender { [self perform:@{@"action": @"toggle_menu_task"}]; }
 
 - (void)toggleMenuClock:(__unused id)sender { [self perform:@{@"action": @"toggle_menu_clock"}]; }
 
@@ -826,7 +1022,9 @@ static OSStatus HotkeyEvent(__unused EventHandlerCallRef next, EventRef event, v
     if (ok && [self openEngineAt:_dataDirectory]) {
         [self refreshFull];
         _clock = mb_clocks(_engine);
-        ok = _tasks.count == 1 && [_tasks.firstObject[@"title"] isEqualToString:@"Ship MinuteBar"]
+        ok = _tasks.count == 2 && [_tasks.firstObject[@"title"] isEqualToString:@"Review stopwatch"]
+            && [_tasks.lastObject[@"timer_ms"] unsignedLongLongValue] >= 2000
+            && [_tasks.firstObject[@"watch_ms"] unsignedLongLongValue] > 0
             && _clock.timer_finished && !_clock.watch_running && _laps.count == 1;
     } else {
         ok = NO;
@@ -837,41 +1035,109 @@ static OSStatus HotkeyEvent(__unused EventHandlerCallRef next, EventRef event, v
     return ok;
 }
 
+- (BOOL)saveSmokePreview:(NSString *)name {
+    NSString *directory = NSProcessInfo.processInfo.environment[@"MINUTEBAR_SMOKE_PREVIEWS"];
+    if (!directory.length) return YES;
+    NSView *root = _popover.contentViewController.view;
+    NSRect screen = NSScreen.mainScreen.visibleFrame;
+    NSRect frame = NSMakeRect(NSMaxX(screen) - PanelWidth - 22, NSMaxY(screen) - PanelHeight - 22, PanelWidth, PanelHeight);
+    NSPanel *canvas = [[NSPanel alloc] initWithContentRect:frame styleMask:NSWindowStyleMaskNonactivatingPanel
+                                                  backing:NSBackingStoreBuffered defer:NO];
+    canvas.releasedWhenClosed = NO;
+    canvas.backgroundColor = NSColor.windowBackgroundColor;
+    canvas.contentView = root;
+    [canvas orderFrontRegardless];
+    [canvas displayIfNeeded];
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
+    NSTask *capture = [NSTask new];
+    capture.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/screencapture"];
+    capture.arguments = @[@"-x", @"-o", [NSString stringWithFormat:@"-l%ld", canvas.windowNumber],
+                          [directory stringByAppendingPathComponent:name]];
+    NSError *error = nil;
+    BOOL launched = canvas.windowNumber > 0 && [capture launchAndReturnError:&error];
+    if (launched) [capture waitUntilExit];
+    BOOL captured = launched && capture.terminationStatus == 0;
+    if (!captured) fprintf(stderr, "Could not capture %s (window %ld): %s\n", name.UTF8String, canvas.windowNumber,
+                           error ? error.localizedDescription.UTF8String : "screen capture unavailable");
+    [canvas orderOut:nil];
+    canvas.contentView = nil;
+    return captured;
+}
+
+- (BOOL)smokeSelectTask:(id)task inPicker:(NSPopUpButton *)picker {
+    NSInteger index = [picker indexOfItemWithRepresentedObject:task];
+    if (index < 0 || ![picker itemAtIndex:index].isEnabled) return NO;
+    [picker.menu performActionForItemAtIndex:index];
+    id selection = picker == _timerPicker ? _timerChoice : _watchChoice;
+    return [selection isEqual:task];
+}
+
 - (BOOL)smokeControls {
     if (ParseDuration(@"1:02:03") != 3723 || ParseDuration(@"1:60") || ParseDuration(@"1440")) return NO;
     _taskEntry.stringValue = @"Ship MinuteBar";
     [self addTask:nil];
-    _taskEntry.stringValue = @"Completed task";
+    if (![_status.button.title isEqualToString:@"Ship MinuteBar"]) return NO;
+    _taskEntry.stringValue = @"Review stopwatch";
     [self addTask:nil];
+    NSNumber *timerTask = _tasks.firstObject[@"id"];
+    NSNumber *watchTask = _tasks.lastObject[@"id"];
+    NSView *row = [self tableView:_taskTable viewForTableColumn:_taskTable.tableColumns.firstObject row:1];
+    for (NSView *view in row.subviews) {
+        if ([view isKindOfClass:NSButton.class] && [(NSButton *)view action] == @selector(focusTask:)) {
+            [(NSButton *)view performClick:nil];
+        }
+    }
+    if (![_status.button.title isEqualToString:@"Review stopwatch"]) return NO;
     [_taskTable selectRowIndexes:[NSIndexSet indexSetWithIndex:1] byExtendingSelection:NO];
     NSEvent *up = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:(NSEventModifierFlagOption | NSEventModifierFlagNumericPad | NSEventModifierFlagFunction)
                                 timestamp:0 windowNumber:0 context:nil characters:@"\uF700" charactersIgnoringModifiers:@"\uF700"
                                 isARepeat:NO keyCode:126];
     [_taskTable keyDown:up];
-    if (![_tasks.firstObject[@"title"] isEqualToString:@"Completed task"]) return NO;
-    NSView *cell = [self tableView:_taskTable viewForTableColumn:_taskTable.tableColumns.firstObject row:0];
-    [(NSButton *)cell.subviews.firstObject performClick:nil];
-    [self clearDone:nil];
-    if (_tasks.count != 1 || _taskTable.numberOfRows != 1) return NO;
+    if (![_tasks.firstObject[@"id"] isEqual:watchTask]) return NO;
+    SmokeDrag *drag = [SmokeDrag new];
+    drag.draggingSource = _taskTable;
+    drag.draggingPasteboard = [NSPasteboard pasteboardWithUniqueName];
+    [drag.draggingPasteboard writeObjects:@[[self tableView:_taskTable pasteboardWriterForRow:1]]];
+    id<NSDraggingInfo> dragInfo = (id<NSDraggingInfo>)drag;
+    if ([self tableView:_taskTable validateDrop:dragInfo proposedRow:0 proposedDropOperation:NSTableViewDropAbove] != NSDragOperationMove ||
+        ![self tableView:_taskTable acceptDrop:dragInfo row:0 dropOperation:NSTableViewDropAbove] ||
+        ![_tasks.firstObject[@"id"] isEqual:timerTask]) return NO;
+    [_taskTable selectRowIndexes:[NSIndexSet indexSetWithIndex:1] byExtendingSelection:NO];
+    [_taskTable keyDown:up];
 
     _tabs.selectedSegment = 1;
     [self changeTab:nil];
-    _duration.stringValue = @"0:01";
+    if (![self smokeSelectTask:timerTask inPicker:_timerPicker]) return NO;
+    BOOL captures = NSProcessInfo.processInfo.environment[@"MINUTEBAR_SMOKE_PREVIEWS"] != nil;
+    uint64_t duration = captures ? 5 : 2;
+    _duration.stringValue = [NSString stringWithFormat:@"0:%02llu", (unsigned long long)duration];
     [_timerButton performClick:nil];
+    if (!_clock.timer_running || ![_status.button.title hasPrefix:@"Ship MinuteBar · "]) return NO;
+    if (![self saveSmokePreview:@"minutebar-timer.png"]) return NO;
     _tabs.selectedSegment = 2;
     [self changeTab:nil];
+    if (![self smokeSelectTask:timerTask inPicker:_watchPicker]) return NO;
+    [_watchButton performClick:nil];
+    if (_clock.watch_running || ![_notice.stringValue containsString:@"other clock"]) return NO;
+    if (![self smokeSelectTask:watchTask inPicker:_watchPicker]) return NO;
     [_watchButton performClick:nil];
     [_lapButton performClick:nil];
+    if (![self saveSmokePreview:@"minutebar-stopwatch.png"]) return NO;
     [self toggleMenuClock:nil];
-    if (!_tick || !_clock.watch_running || [_status.button.title length]) return NO;
-    if (!_clock.timer_running || !_clock.watch_running || _lapTable.numberOfRows != 1) return NO;
-    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:1.25]];
+    if (!_tick || !_clock.watch_running || ![_status.button.title isEqualToString:@"Review stopwatch"]) return NO;
+    if (!_clock.timer_running || _lapTable.numberOfRows != 1) return NO;
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:duration + 0.1]];
     if (!_clock.timer_finished || _tick || ![_watchButton.title isEqualToString:@"Pause"]) return NO;
     [_watchButton performClick:nil];
-    BOOL watchPaused = [_watchButton.title isEqualToString:@"Resume"];
+    if (![_watchButton.title isEqualToString:@"Resume"]) return NO;
+    if ([_tasks.firstObject[@"watch_ms"] unsignedLongLongValue] == 0 ||
+        [_tasks.lastObject[@"timer_ms"] unsignedLongLongValue] != duration * 1000) return NO;
+    _tabs.selectedSegment = 0;
+    [self changeTab:nil];
+    if (![self saveSmokePreview:@"minutebar-tasks.png"]) return NO;
     _tabs.selectedSegment = 1;
     [self changeTab:nil];
-    return watchPaused && [_timerState.stringValue isEqualToString:@"Time’s up"];
+    return [_timerState.stringValue isEqualToString:@"Time’s up"];
 }
 @end
 

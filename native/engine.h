@@ -18,10 +18,12 @@ typedef struct {
     bool timer_finished;
     bool watch_running;
     bool show_clock;
+    bool watch_started;
 } MBClockView;
 
 MBClockView mb_clocks(const Engine *engine);
 char *mb_lists(const Engine *engine);
+char *mb_status(const Engine *engine);
 char *mb_apply(Engine *engine, const char *payload);
 void mb_free(char *value);
 void mb_close(Engine *engine);

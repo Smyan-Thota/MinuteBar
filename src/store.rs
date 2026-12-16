@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const SCHEMA: u32 = 1;
+const SCHEMA: u32 = 2;
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -61,8 +61,11 @@ impl Store {
                 "The saved data exceeds the size limit.",
             ));
         }
-        let saved: Saved<State> = serde_json::from_slice(&bytes)?;
-        if saved.schema != SCHEMA || !saved.state.is_valid() {
+        let mut saved: Saved<State> = serde_json::from_slice(&bytes)?;
+        if saved.schema == 1 {
+            saved.state.migrate_v1();
+        }
+        if !matches!(saved.schema, 1 | SCHEMA) || !saved.state.is_valid() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "The saved data uses an unsupported version or contains invalid values.",
@@ -100,6 +103,62 @@ mod tests {
     use super::*;
     use crate::model::{Action, Stamp};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn opens_v1_tasks_and_standalone_clocks_then_saves_stable_ids() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("minutebar-v1-{}-{nonce}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        fs::write(
+            directory.join("state.json"),
+            br#"{
+            "schema": 1,
+            "state": {
+                "tasks": [{"title":"First","done":true},{"title":"Next","done":false}],
+                "timer":{"remaining_ms":21500,"start":null,"finished":false,"duration_s":60},
+                "stopwatch":{"elapsed_ms":1200,"start":null,"laps":[1200]},
+                "shortcut":2,"show_clock":false
+            }
+        }"#,
+        )
+        .unwrap();
+        let (store, mut state) = Store::open(&directory).unwrap();
+        let now = Stamp {
+            wall_ms: 100,
+            continuous_ms: 100,
+            boot: "boot".into(),
+        };
+        assert_eq!(state.tasks[0].id, 1);
+        assert_eq!(state.tasks[1].id, 2);
+        let before = serde_json::to_value(state.status()).unwrap();
+        assert_eq!(before["focus"]["title"], "Next");
+        assert!(before["timer_task"].is_null() && before["watch_task"].is_null());
+        state
+            .apply(
+                Action::Add {
+                    title: "New".into(),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(state.tasks[2].id, 3);
+        store.save(&state).unwrap();
+        drop(store);
+        let (_, restored) = Store::open(&directory).unwrap();
+        assert_eq!(
+            restored
+                .tasks
+                .iter()
+                .map(|task| task.id)
+                .collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn saves_round_trip_and_preserves_corruption() {

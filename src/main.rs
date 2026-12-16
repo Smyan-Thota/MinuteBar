@@ -120,6 +120,12 @@ unsafe extern "C" fn mb_lists(engine: *const Engine) -> *mut c_char {
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn mb_status(engine: *const Engine) -> *mut c_char {
+    let engine = unsafe { &*engine };
+    json(&engine.state.status())
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn mb_apply(engine: *mut Engine, payload: *const c_char) -> *mut c_char {
     let engine = unsafe { &mut *engine };
     let result = (|| {
