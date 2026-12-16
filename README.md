@@ -4,7 +4,7 @@ A local macOS menu bar app for a short task list, a countdown, and a stopwatch. 
 
 Open **MinuteBar.app** and click its checkmark in the menu bar, or press **Control–Shift–Space**. The ellipsis menu has alternate shortcuts, the clock visibility setting, and Quit.
 
-- **Tasks** support Return to add, a checkbox to complete or reopen, double-click to edit, and drag to reorder. Select a row and press Delete, or use its × button.
+- **Tasks** support Return to add, a checkbox to complete or reopen, double-click to edit, and drag to reorder. Select a row and press Option–Up or Option–Down to move it, or Delete to remove it.
 - **Timer** accepts minutes, `M:SS`, or `H:MM:SS`, up to 23:59:59. Use 1-, 5-, 15-, or 25-minute presets, or enter a duration. Pause, resume, reset, and repeat the last countdown. Starting a new timer replaces the current countdown. Enable notifications when macOS asks to receive a timer alert. MinuteBar plays the system beep if notification permission is unavailable.
 - **Stopwatch** shows tenths of a second, supports pause and resume, and records both lap splits and cumulative times. Reset clears the session and laps.
 
@@ -12,7 +12,7 @@ Both clocks can run together. The menu bar gives an active or finished countdown
 
 ## Build and verify
 
-Requires macOS 13 or later, Xcode Command Line Tools, and Rust with Cargo, rustfmt, and Clippy. Rust owns task and clock behavior and the on-disk state. A thin AppKit interface provides the native popover, global hotkey, and notification delivery. The release uses system frameworks and has no packaged runtime or web assets.
+Requires macOS 13 or later, Xcode Command Line Tools, and Rust with Cargo, rustfmt, and Clippy. Rust owns task and clock behavior and the on-disk state. A thin AppKit interface provides the native popover, global hotkey, and notification delivery. The release uses system frameworks and has no packaged runtime or web assets. MinuteBar builds the popover on first open and schedules clock updates only for a visible clock or an impending timer alert.
 
 ```sh
 make check

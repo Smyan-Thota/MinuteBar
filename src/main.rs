@@ -1,7 +1,7 @@
 mod model;
 mod store;
 
-use model::{Action, Stamp, State};
+use model::{Action, ClockView, Stamp, State};
 use std::{
     ffi::{CStr, CString, c_char, c_int},
     os::unix::ffi::OsStrExt,
@@ -108,9 +108,15 @@ unsafe extern "C" fn mb_open(path: *const c_char, error: *mut *mut c_char) -> *m
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn mb_snapshot(engine: *const Engine, full: bool) -> *mut c_char {
+unsafe extern "C" fn mb_clocks(engine: *const Engine) -> ClockView {
     let engine = unsafe { &*engine };
-    json(&engine.state.snapshot(&engine.clock.now(), full))
+    engine.state.clocks(&engine.clock.now())
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn mb_lists(engine: *const Engine) -> *mut c_char {
+    let engine = unsafe { &*engine };
+    json(&engine.state.lists())
 }
 
 #[unsafe(no_mangle)]

@@ -76,20 +76,23 @@ pub struct State {
     pub show_clock: bool,
 }
 
-#[derive(Debug, Serialize)]
-pub struct Snapshot<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tasks: Option<&'a [Task]>,
+#[derive(Debug)]
+#[repr(C)]
+pub struct ClockView {
     timer_ms: u64,
-    timer_running: bool,
-    timer_finished: bool,
     duration_s: u64,
     watch_ms: u64,
-    watch_running: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    laps: Option<&'a [u64]>,
     shortcut: usize,
+    timer_running: bool,
+    timer_finished: bool,
+    watch_running: bool,
     show_clock: bool,
+}
+
+#[derive(Serialize)]
+pub struct Lists<'a> {
+    tasks: &'a [Task],
+    laps: &'a [u64],
 }
 
 #[derive(Debug, Deserialize)]
@@ -142,18 +145,23 @@ impl State {
             && self.shortcut <= 4
     }
 
-    pub fn snapshot(&self, now: &Stamp, full: bool) -> Snapshot<'_> {
-        Snapshot {
-            tasks: full.then_some(&self.tasks),
+    pub fn clocks(&self, now: &Stamp) -> ClockView {
+        ClockView {
             timer_ms: self.timer.remaining(now),
-            timer_running: self.timer.start.is_some(),
-            timer_finished: self.timer.finished,
             duration_s: self.timer.duration_s,
             watch_ms: self.stopwatch.elapsed(now),
-            watch_running: self.stopwatch.start.is_some(),
-            laps: full.then_some(&self.stopwatch.laps),
             shortcut: self.shortcut,
+            timer_running: self.timer.start.is_some(),
+            timer_finished: self.timer.finished,
+            watch_running: self.stopwatch.start.is_some(),
             show_clock: self.show_clock,
+        }
+    }
+
+    pub fn lists(&self) -> Lists<'_> {
+        Lists {
+            tasks: &self.tasks,
+            laps: &self.stopwatch.laps,
         }
     }
 
@@ -325,13 +333,13 @@ mod tests {
             .apply(Action::StartTimer { seconds: 10 }, stamp(100))
             .unwrap();
         state.apply(Action::ToggleTimer, stamp(1_100)).unwrap();
-        assert_eq!(state.snapshot(&stamp(12_000), true).timer_ms, 9_000);
+        assert_eq!(state.clocks(&stamp(12_000)).timer_ms, 9_000);
         state.apply(Action::ToggleTimer, stamp(12_000)).unwrap();
         assert!(!state.apply(Action::FinishTimer, stamp(20_999)).unwrap());
         assert!(state.apply(Action::FinishTimer, stamp(21_000)).unwrap());
         assert!(!state.apply(Action::FinishTimer, stamp(22_000)).unwrap());
         state.apply(Action::ToggleTimer, stamp(22_000)).unwrap();
-        assert_eq!(state.snapshot(&stamp(22_000), true).timer_ms, 10_000);
+        assert_eq!(state.clocks(&stamp(22_000)).timer_ms, 10_000);
     }
 
     #[test]
@@ -347,8 +355,8 @@ mod tests {
         state.apply(Action::Lap, now.clone()).unwrap();
         state.apply(Action::ToggleWatch, now.clone()).unwrap();
         let restored: State = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-        let view = restored.snapshot(&now, true);
-        assert_eq!(view.laps, Some(&[1_000][..]));
+        let view = restored.clocks(&now);
+        assert_eq!(restored.lists().laps, &[1_000]);
         assert_eq!(view.watch_ms, 1_000);
         assert_eq!(view.timer_ms, 59_000);
         let after_reboot = Stamp {
@@ -356,6 +364,6 @@ mod tests {
             continuous_ms: 3,
             boot: "new".into(),
         };
-        assert_eq!(restored.snapshot(&after_reboot, true).timer_ms, 0);
+        assert_eq!(restored.clocks(&after_reboot).timer_ms, 0);
     }
 }
